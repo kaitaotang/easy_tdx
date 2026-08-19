@@ -32,7 +32,7 @@ from easy_tdx.web.backtest_schemas import (
     TaskSummary,
     serialize_result,
 )
-from easy_tdx.web.deps import get_client, get_optional_ex_client
+from easy_tdx.web.deps import get_client, get_optional_ex_client, get_optional_mac_client
 from easy_tdx.web.task_runner import get_runner
 
 router = APIRouter(tags=["backtest"])
@@ -194,15 +194,26 @@ async def run_multi_strategy_backtest_async(
     req: MultiStrategyBacktestRequest,
     client: Any = Depends(get_client),
     ex_client: Any | None = Depends(get_optional_ex_client),
+    mac_client: Any | None = Depends(get_optional_mac_client),
 ) -> TaskSubmitResponse:
     """提交多策略组合回测后台任务（资金分仓 / 并行制）。
 
     勾选 N 个策略，各自在原标的（取最新行情）上独立回测，各拿总资金 1/N。
     单个策略取数失败则跳过（不中断整组），全部失败返回 400。结果为
     MultiStrategyResult（结构同 PortfolioResult），通过 GET /backtest/tasks/{task_id} 轮询。
+    A 股行情与单标的 /bars 共用 MAC 优先、标准 TDX 兜底的数据路径。
     """
-    slots = await _fetch_multi_strategy_bars(client, req.items, ex_client)
+    slots = await _fetch_multi_strategy_bars(client, req.items, ex_client, mac_client)
     if not slots:
+        has_extended_market = any(
+            str(item.symbol).split(":", 1)[0].upper() in {"US_STOCK", "HK_MAIN_BOARD"}
+            for item in req.items
+        )
+        if has_extended_market and ex_client is None:
+            raise ValueError(
+                "组合包含美股或港股，但扩展市场行情客户端未启用；"
+                "请使用 easy-tdx serve --ex 重启服务后再重跑"
+            )
         raise ValueError("所有策略槽位均未取到有效行情数据")
 
     snapshot = req.model_copy()
@@ -504,11 +515,13 @@ async def _fetch_multi_strategy_bars(
     client: Any,
     items: list[Any],
     ex_client: Any | None = None,
+    mac_client: Any | None = None,
 ) -> list[Any]:
     """逐个策略槽位取行情 + 构造策略实例，组装 StrategySlot 列表（async）。
 
     每条 item 自带 symbol（如 "SH:601088" 或 "US_STOCK:SCHD"）、category、
-    start/end_date、strategy+params。A 股走标准客户端，扩展市场走 ex_client。
+    start/end_date、strategy+params。A 股优先走 MAC 客户端（与 /bars 单标的
+    行情路径一致），不可用时回退标准客户端；扩展市场走 ex_client。
     单条取数或策略构造失败则跳过（不中断整组）。返回的 StrategySlot 已绑定好策略
     实例与 df，可直接交给后台线程跑引擎（避免把 async client 带进线程）。
     """
@@ -587,13 +600,48 @@ async def _fetch_multi_strategy_bars(
                             page_size,
                         )
                 else:
-                    page_df = await client.get_security_bars(
-                        market_from_str(market_str),
-                        code,
-                        category_from_str(item.category),
-                        page * page_size,
-                        page_size,
-                    )
+                    # /bars 已迁移到 MAC 协议并支持复权；组合重跑也必须复用
+                    # 同一行情源。旧版本这里只调用标准 TDX 客户端，标准客户端
+                    # 未连接或对部分 ETF 返回空数据时会把所有槽位静默跳过。
+                    if mac_client is not None:
+                        from easy_tdx.mac.enums import Adjust
+                        from easy_tdx.web.convert import (
+                            market_value_from_str,
+                            period_times_from_category,
+                        )
+
+                        try:
+                            period, times = period_times_from_category(
+                                category_from_str(item.category)
+                            )
+                            page_df = await mac_client.get_stock_kline(
+                                market_value_from_str(market_str),
+                                code,
+                                period,
+                                page * page_size,
+                                page_size,
+                                times,
+                                adjust=Adjust.QFQ,
+                            )
+                        except Exception:
+                            # MAC 未连接/服务端暂时无响应时，继续尝试标准 TDX。
+                            page_df = pd.DataFrame()
+                        if page_df is None or len(page_df) == 0:
+                            page_df = await client.get_security_bars(
+                                market_from_str(market_str),
+                                code,
+                                category_from_str(item.category),
+                                page * page_size,
+                                page_size,
+                            )
+                    else:
+                        page_df = await client.get_security_bars(
+                            market_from_str(market_str),
+                            code,
+                            category_from_str(item.category),
+                            page * page_size,
+                            page_size,
+                        )
             except Exception:
                 break
             if page_df is None or len(page_df) == 0:
@@ -601,9 +649,21 @@ async def _fetch_multi_strategy_bars(
             frames.append(page_df)
             if item.start_date and len(page_df) > 0:
                 dt_col = "datetime" if "datetime" in page_df.columns else "date"
-                oldest = str(page_df[dt_col].iloc[-1])[:10]
-                if oldest <= item.start_date:
-                    break
+                # 标准 TDX 页通常是新→旧，MAC/扩展客户端通常是旧→新；
+                # 取整页最早日期而不是依赖返回顺序，避免翻页提前停止。
+                values = page_df[dt_col]
+                if pd.api.types.is_numeric_dtype(values):
+                    numeric_dates = pd.to_numeric(values, errors="coerce").dropna()
+                    oldest_key = (
+                        int(numeric_dates.min()) if not numeric_dates.empty else None
+                    )
+                    start_key = int(item.start_date.replace("-", ""))
+                    if oldest_key is not None and oldest_key <= start_key:
+                        break
+                else:
+                    oldest = pd.to_datetime(values, errors="coerce").min()
+                    if pd.notna(oldest) and str(oldest)[:10] <= item.start_date:
+                        break
             if len(page_df) < page_size:
                 break
         if not frames:

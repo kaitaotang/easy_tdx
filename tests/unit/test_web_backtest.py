@@ -811,6 +811,53 @@ async def test_fetch_multi_strategy_bars_uses_extended_market_client():
     assert ex_client.calls[0]["count"] == 700
 
 
+@pytest.mark.asyncio
+async def test_fetch_multi_strategy_bars_prefers_mac_client_for_a_share():
+    """多策略组合必须复用单标的行情使用的 MAC 客户端。"""
+    from easy_tdx.web.backtest_schemas import MultiStrategyItem
+    from easy_tdx.web.routers.backtest import _fetch_multi_strategy_bars
+
+    class StandardClient:
+        async def get_security_bars(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            raise AssertionError("MAC 可用时不应调用标准 A 股行情接口")
+
+    class MacClient:
+        def __init__(self):
+            self.calls = []
+
+        async def get_stock_kline(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            self.calls.append((args, kwargs))
+            n = 120
+            close = np.linspace(10.0, 12.0, n)
+            return pd.DataFrame(
+                {
+                    "datetime": pd.date_range("2024-01-01", periods=n, freq="B"),
+                    "open": close - 0.1,
+                    "high": close + 0.2,
+                    "low": close - 0.2,
+                    "close": close,
+                    "vol": np.full(n, 1000.0),
+                    "amount": close * 1000,
+                }
+            )
+
+    mac_client = MacClient()
+    item = MultiStrategyItem(
+        strategy="ma_cross",
+        params={"fast": 5, "slow": 20},
+        symbol="SH:600000",
+        category="DAY",
+    )
+
+    slots = await _fetch_multi_strategy_bars(StandardClient(), [item], mac_client=mac_client)
+
+    assert len(slots) == 1
+    assert slots[0].symbol == "SH:600000"
+    assert mac_client.calls[0][0][0] == 1  # Market.SH
+    assert mac_client.calls[0][0][1] == "600000"
+    assert mac_client.calls[0][1]["count"] == 800
+
+
 def test_portfolio_backtest_endpoint(client, monkeypatch):
     """POST /backtest/portfolio/run/async 端到端（mock 行情取数）。"""
     import pandas as pd
