@@ -60,11 +60,7 @@ def build_dividend_profile(
     if div_df.empty or "fenhong" not in div_df.columns:
         return _fallback_profile(empty, fallback_yield_pct, fallback_source)
     date_col = (
-        "date"
-        if "date" in div_df.columns
-        else "datetime"
-        if "datetime" in div_df.columns
-        else None
+        "date" if "date" in div_df.columns else "datetime" if "datetime" in div_df.columns else None
     )
     if date_col is None:
         return _fallback_profile(empty, fallback_yield_pct, fallback_source)
@@ -141,9 +137,7 @@ def build_dividend_profile(
     yields[has_history] = trailing_cash[has_history] / close[has_history] * 100.0
     valid_yield = np.isfinite(yields)
     if not bool(valid_yield.any()):
-        empty["note"] = (
-            "回测区间内没有已发生的现金分红，无法计算历史股息率"
-        )
+        empty["note"] = "回测区间内没有已发生的现金分红，无法计算历史股息率"
         return _fallback_profile(empty, fallback_yield_pct, fallback_source)
 
     history: list[dict[str, Any]] = []
@@ -169,8 +163,7 @@ def build_dividend_profile(
         "event_count": int(positive_cash_events.sum()),
         "history": history,
         "note": (
-            "按除权日已发生现金分红计算近12个月股息率；"
-            "分位值为当前回测区间内历史有效日的百分位"
+            "按除权日已发生现金分红计算近12个月股息率；分位值为当前回测区间内历史有效日的百分位"
         ),
     }
 

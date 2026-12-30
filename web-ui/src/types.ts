@@ -421,6 +421,71 @@ export interface MultiStrategyBacktestRequest {
   execution?: ExecutionMode
 }
 
+// 每条策略各自使用一份完整本金，不提供组合总资金或权重。
+export interface IndependentRequest {
+  items: MultiStrategyItem[]
+  cash_per_strategy: number
+  commission: number
+  min_commission?: number
+  stamp_tax?: number
+  slippage: number
+  execution: ExecutionMode
+  walk_forward: boolean
+}
+
+export interface PeriodMetrics {
+  total_return: number
+  annual_return: number
+  max_drawdown: number
+  positive_months: number
+  month_count: number
+  positive_month_rate: number
+}
+
+export interface IndependentAccount extends BacktestResult {
+  performance: Performance & PeriodMetrics & {
+    net_profit: number
+    trading_cost: number
+    average_exposure: number
+    excess_return?: number
+  }
+}
+
+export interface IndependentResult {
+  mode: 'independent'
+  symbol: string
+  cash_per_strategy: number
+  start_date: string
+  end_date: string
+  price_basis: string
+  bars: Bar[]
+  individual_results: Record<string, IndependentAccount>
+  benchmark: IndependentAccount
+  validation: {
+    train_bars: number
+    test_bars: number
+    neighbors: Record<string, Array<{
+      params: NonNullable<MultiStrategyItem['params']>
+      annual_return: number
+      total_return: number
+      max_drawdown: number
+      win_trades: number
+      total_trades: number
+    }>>
+    windows: Array<{
+      train_start: string
+      train_end: string
+      test_start: string
+      test_end: string
+      test_bars: number
+      selected: string
+      scores: Record<string, number>
+      strategies: Record<string, PeriodMetrics>
+      benchmark: PeriodMetrics
+    }>
+  } | null
+}
+
 // ── 服务器设置（GET /api/v1/server/hosts 等） ────────────────────────────────
 
 /** 单个通达信服务器的状态信息。 */

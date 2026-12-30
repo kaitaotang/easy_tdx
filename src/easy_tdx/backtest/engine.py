@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from easy_tdx.backtest.market_rules import trading_rules
 from easy_tdx.backtest.orders import OrderSimulator
 from easy_tdx.backtest.performance import PerformanceAnalyzer
 from easy_tdx.backtest.portfolio import PortfolioTracker
@@ -53,8 +54,8 @@ class BacktestEngine:
         strategy: type[Strategy] | Strategy,
         cash: float = 100000.0,
         commission: float = 0.0003,
-        min_commission: float = 5.0,
-        stamp_tax: float = 0.001,
+        min_commission: float | None = None,
+        stamp_tax: float | None = None,
         slippage: float = 0.0,
         execution: str = "next_open",
         position_mode: str = "full",
@@ -64,6 +65,7 @@ class BacktestEngine:
         slippage_model: SlippageModel | None = None,
         execution_model: ExecutionModel | None = None,
         warmup_bars: int = 0,
+        symbol: str | None = None,
     ):
         """Initialize engine.
 
@@ -73,7 +75,8 @@ class BacktestEngine:
             commission: Commission rate (e.g., 0.0003 = 0.03%)
             min_commission: Minimum commission per trade
             stamp_tax: Stamp tax rate (for sells)
-            slippage: Slippage rate
+            slippage: Fixed price impact per share, in the instrument's currency
+            symbol: Market-prefixed code for market-specific lot sizes and taxes
             execution: Execution mode ('next_open', 'next_close')
             position_mode: Position mode ('full', 'long_only', 'short_only')
             reject_policy: Reject policy ('reduce', 'reject')
@@ -91,11 +94,14 @@ class BacktestEngine:
         self._strategy_cls = strategy if isinstance(strategy, type) else type(strategy)
         self._strategy_instance = strategy if isinstance(strategy, Strategy) else None
 
-        self._cash = cash
-        self._commission = commission
-        self._min_commission = min_commission
-        self._stamp_tax = stamp_tax
-        self._slippage = slippage
+        self._cash = float(cash)
+        self._symbol = symbol
+        rules = trading_rules(symbol, commission, min_commission, stamp_tax, slippage)
+        self._lot_size = rules.lot_size
+        self._commission = rules.commission
+        self._min_commission = rules.min_commission
+        self._stamp_tax = rules.stamp_tax
+        self._slippage = rules.slippage
         self._execution = execution
         self._position_mode = position_mode
         self._reject_policy = reject_policy
@@ -165,6 +171,7 @@ class BacktestEngine:
                 stamp_tax=self._stamp_tax,
                 slippage=self._slippage,
                 slippage_model=self._slippage_model,
+                lot_size=self._lot_size,
             )
             trades = simulator.simulate(
                 signals=signals,
@@ -189,6 +196,11 @@ class BacktestEngine:
         # Config snapshot
         config = {
             "cash": self._cash,
+            "symbol": self._symbol,
+            "lot_size": self._lot_size,
+            "min_commission": self._min_commission,
+            "stamp_tax": self._stamp_tax,
+            "slippage": self._slippage,
             "commission": self._commission,
             "execution": self._execution,
             "position_mode": self._position_mode,
@@ -210,11 +222,7 @@ class BacktestEngine:
             if dividends is not None or dividend_yield_pct is not None
             else None
         )
-        if (
-            dividend_profile is not None
-            and dividend_source
-            and not dividend_profile.get("source")
-        ):
+        if dividend_profile is not None and dividend_source and not dividend_profile.get("source"):
             note = str(dividend_profile.get("note") or "")
             dividend_profile["note"] = f"{note}（参考来源：{dividend_source}）"
             dividend_profile["source"] = dividend_source
@@ -455,8 +463,8 @@ class BacktestEngine:
             price = sig.price or est_price
             if sig.direction == "BUY":
                 if sig.size == 0:
-                    # Full position: estimate shares (100-lot rounding)
-                    shares = int(strat._cash / (price * (1 + self._commission)) / 100) * 100
+                    lot = self._lot_size
+                    shares = int(strat._cash / (price * (1 + self._commission)) / lot) * lot
                     if shares > 0:
                         strat._position_size += shares
                         strat._cash -= shares * price
@@ -487,13 +495,17 @@ class BacktestEngine:
         for trade in trades:
             if not trade.rejected:
                 if trade.direction == "BUY":
-                    position_cost += trade.size * trade.price + trade.commission
+                    position_cost += trade.size * trade.price + trade.commission + trade.slippage
                     position_size += trade.size
                     trade.pnl = 0.0
                 elif trade.direction == "SELL":
                     if position_size > 0:
                         avg_cost = position_cost / position_size
-                        trade.pnl = (trade.price - avg_cost) * trade.size - trade.commission
+                        trade.pnl = (
+                            (trade.price - avg_cost) * trade.size
+                            - trade.commission
+                            - trade.slippage
+                        )
                         # 记录本次卖出对应的持仓成本基数，用于派生单笔收益率
                         trade.cost_basis = avg_cost * trade.size
                         position_cost -= avg_cost * trade.size

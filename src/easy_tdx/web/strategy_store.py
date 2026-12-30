@@ -260,9 +260,7 @@ class StrategyStore:
         values: list[Any] = []
         for key, value in updates.items():
             assignments.append(f"{key} = ?")
-            values.append(
-                json.dumps(value, ensure_ascii=False) if key in json_fields else value
-            )
+            values.append(json.dumps(value, ensure_ascii=False) if key in json_fields else value)
         now = _now_iso()
         assignments.append("updated_at = ?")
         values.extend([now, strategy_id])

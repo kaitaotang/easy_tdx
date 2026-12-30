@@ -11,6 +11,7 @@ const props = defineProps<{
   strategies: StrategySchema[]
   strategy: string
   params: Record<string, number | string | boolean>
+  preserveInitialParams?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -26,11 +27,13 @@ const selectedSchema = computed(
 // 切换策略时重置参数为默认值
 watch(
   selectedSchema,
-  (schema) => {
+  (schema, previous) => {
     if (!schema) return
     const defaults: Record<string, number | string | boolean> = {}
     for (const p of schema.params) defaults[p.name] = p.default
-    emit('update:params', defaults)
+    emit('update:params', props.preserveInitialParams && !previous
+      ? { ...defaults, ...props.params }
+      : defaults)
   },
   { immediate: true },
 )
@@ -100,6 +103,7 @@ function updateParam(p: ParamSchema, raw: string | boolean) {
           :min="p.min_value"
           :max="p.max_value"
           :step="p.type === 'float' ? 'any' : '1'"
+          required
           @input="updateParam(p, ($event.target as HTMLInputElement).value)"
         />
       </div>

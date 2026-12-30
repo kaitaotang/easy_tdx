@@ -44,12 +44,13 @@ function buildOption(
   const allDates = Array.from(new Set(series.flatMap((s) => s.dates))).sort()
   return {
     backgroundColor: 'transparent',
+    color: ['#6cafff', '#a5d85f', '#ce9aff', '#ffaf55', '#46cfbd', '#fc8294', '#dad778'],
     tooltip: {
       trigger: 'axis',
       valueFormatter: (v: number | string) => fmt2(Number(v)),
     },
-    legend: { top: 0, data: series.map((s) => s.name) },
-    grid: { left: '8%', right: '5%', top: 30, bottom: 50 },
+    legend: { top: 0, type: 'scroll', data: series.map((s) => s.name) },
+    grid: { left: 60, right: 36, top: 54, bottom: 50 },
     xAxis: {
       type: 'category',
       data: allDates,

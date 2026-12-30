@@ -1,11 +1,20 @@
 <script setup lang="ts">
 // 成交记录表。展示每笔成交的方向/数量/价格/费用/盈亏。
 
-import type { Trade } from '../types'
+import { computed } from 'vue'
+import type { EquityPoint, Trade } from '../types'
 
-defineProps<{
+const props = defineProps<{
   trades: Trade[]
+  equityCurve?: EquityPoint[]
 }>()
+
+const cashByDay = computed(() => new Map(props.equityCurve?.map(p => [p.datetime, p.cash])))
+function money(amount?: number) {
+  return amount == null ? '—' : amount.toLocaleString('zh-CN', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  })
+}
 
 function fmtDate(s: string): string {
   return s.slice(0, 10)
@@ -36,9 +45,12 @@ function sourceLabel(trade: Trade): string {
           <th>信号</th>
           <th class="num">数量</th>
           <th class="num">价格</th>
+          <th v-if="equityCurve" class="num">成交金额</th>
           <th class="num">止损参考</th>
           <th class="num">止盈参考</th>
           <th class="num">手续费</th>
+          <th v-if="equityCurve" class="num">滑点费用</th>
+          <th v-if="equityCurve" class="num">当日剩余现金</th>
           <th class="num">盈亏</th>
         </tr>
       </thead>
@@ -53,11 +65,14 @@ function sourceLabel(trade: Trade): string {
           </td>
           <td class="num">{{ fmtNum(t.size, 0) }}</td>
           <td class="num">{{ fmtNum(t.price, 3) }}</td>
+          <td v-if="equityCurve" class="num">{{ t.rejected ? '—' : money(t.price * t.size) }}</td>
           <td class="num risk-price">{{ t.stop_loss == null ? '-' : fmtNum(t.stop_loss, 3) }}</td>
           <td class="num risk-price take-profit">
             {{ t.take_profit == null ? '-' : fmtNum(t.take_profit, 3) }}
           </td>
           <td class="num muted">{{ fmtNum(t.commission, 2) }}</td>
+          <td v-if="equityCurve" class="num">{{ money(t.slippage) }}</td>
+          <td v-if="equityCurve" class="num">{{ money(cashByDay.get(t.datetime)) }}</td>
           <td class="num" :class="{ pos: t.pnl > 0, neg: t.pnl < 0 }">
             {{ t.pnl === 0 ? '-' : fmtNum(t.pnl, 2) }}
           </td>

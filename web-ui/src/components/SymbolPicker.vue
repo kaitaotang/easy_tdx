@@ -84,6 +84,9 @@ async function loadBars(): Promise<boolean> {
         endDate.value,
       )
       sourceLabel = `${exMarket}:${c.toUpperCase()} ${category.value} ${range}`
+      if (exMarket === 'US_STOCK' && category.value === 'DAY') {
+        sourceLabel += ' · Yahoo Finance 前复权（含拆股和分红再投资）'
+      }
     } else {
       // A股走标准接口
       const market = detectMarket(c)

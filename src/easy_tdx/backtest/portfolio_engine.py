@@ -86,8 +86,8 @@ class PortfolioBacktestEngine:
         total_cash: float = 200_000.0,
         allocation: str = "equal",
         commission: float = 0.0003,
-        min_commission: float = 5.0,
-        stamp_tax: float = 0.001,
+        min_commission: float | None = None,
+        stamp_tax: float | None = None,
         slippage: float = 0.0,
         execution: str = "next_open",
         chanlun_level: str | None = None,
@@ -151,6 +151,7 @@ class PortfolioBacktestEngine:
 
             engine = BacktestEngine(
                 strategy=self._strategy,
+                symbol=f"{stock.market}:{stock.code}",
                 cash=cash,
                 commission=self._commission,
                 min_commission=self._min_commission,

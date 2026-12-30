@@ -14,14 +14,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
 
 from easy_tdx.backtest.performance import PerformanceAnalyzer
 from easy_tdx.backtest.types import BacktestResult
-
 
 LOOKBACK = 120
 ATR_WINDOW = 14
@@ -147,7 +147,7 @@ def _annotate_trade_volatility(slot: Any, result: BacktestResult) -> None:
     vf = _volatility_frame(slot.df)
     trades = result.trades.copy()
     trade_index = _datetime_index(trades["datetime"])
-    aligned = vf.reindex(trade_index, method="ffill")
+    aligned = vf.shift(1).reindex(trade_index, method="ffill")
     is_buy = trades["direction"].astype(str).eq("BUY").to_numpy()
     for source, target in (
         ("atr_pct", "atr_pct"),
@@ -163,7 +163,7 @@ def _annotate_trade_volatility(slot: Any, result: BacktestResult) -> None:
     result.trades = trades
 
 
-def _cap_weights(raw: np.ndarray, active: np.ndarray) -> np.ndarray:
+def _cap_weights(raw: NDArray[np.float64], active: NDArray[np.bool_]) -> NDArray[np.float64]:
     """限制单策略和组合总仓位，剩余部分保留现金。"""
     weights = np.zeros_like(raw, dtype=float)
     active_indices = np.flatnonzero(active & np.isfinite(raw) & (raw > 0))
@@ -173,7 +173,8 @@ def _cap_weights(raw: np.ndarray, active: np.ndarray) -> np.ndarray:
     # 一个策略独自发信号时也不超过 60%；两个以上活跃时最多投入 90%。
     target_exposure = min(MAX_TOTAL_EXPOSURE, MAX_STRATEGY_WEIGHT * len(active_indices))
     remaining = target_exposure
-    available = active_indices.tolist()
+    # flatnonzero 始终返回一维索引，tolist 的类型标注还包含其他维度。
+    available = cast(list[int], active_indices.tolist())
     while available and remaining > 1e-12:
         raw_sum = float(raw[available].sum())
         if raw_sum <= 0:
@@ -283,7 +284,9 @@ def build_volatility_comparison(
         returns.append(ret.fillna(0.0))
         # 只用前一日持仓和波动，避免用成交日结果反推当天权重。
         active_series.append(
-            item["active"].reindex(index).ffill().fillna(False).shift(1).fillna(False)
+            item["active"]
+            .reindex(index, method="ffill", fill_value=False)
+            .shift(1, fill_value=False)
         )
         atr_series.append(item["atr_pct"].reindex(index).ffill().shift(1))
         realized_series.append(item["realized_vol"].reindex(index).ffill().shift(1))

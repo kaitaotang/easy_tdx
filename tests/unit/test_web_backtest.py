@@ -96,6 +96,22 @@ def test_strategy_build_with_custom_params():
     assert inst.p["slow"] == 30
 
 
+def test_ma_cross_rejects_reversed_periods():
+    """双均线策略必须保持快线周期小于慢线周期。"""
+    from easy_tdx.backtest.strategies import get_registry
+
+    with pytest.raises(ValueError, match="快线周期小于慢线周期"):
+        get_registry().get("ma_cross").build({"fast": 60, "slow": 30})
+
+
+def test_ema_cross_rejects_reversed_periods():
+    """EMA 双线策略也必须保持快线周期小于慢线周期。"""
+    from easy_tdx.backtest.strategies import get_registry
+
+    with pytest.raises(ValueError, match="快线周期小于慢线周期"):
+        get_registry().get("ema_cross").build({"fast": 30, "slow": 20})
+
+
 def test_atr_trend_risk_schema_exposes_operation_parameters():
     """ATR 趋势风控应暴露趋势、止损、移动止损和可选止盈参数。"""
     from easy_tdx.backtest.strategies import get_registry

@@ -78,12 +78,12 @@ def test_create_app_returns_fastapi_instance():
     app = create_app()
     assert app.title == "easy-tdx API"
 
-    # Check routers are mounted
-    routes = [r.path for r in app.routes]
+    # FastAPI may keep included routers nested. Check the exposed endpoints.
+    routes = app.openapi()["paths"]
     assert any("/api/v1/security" in r for r in routes)
     assert any("/api/v1/bars" in r for r in routes)
     assert any("/api/v1/chanlun" in r for r in routes)
-    assert any("/ws/realtime" in r for r in routes)
+    assert "/ws/realtime/" in app.url_path_for("realtime_websocket", symbol="SH:512890")
 
 
 def test_deps_get_client_type():
@@ -420,7 +420,7 @@ def test_full_app_routes_registered():
     from easy_tdx.web import create_app
 
     app = create_app()
-    all_paths = [r.path for r in app.routes]
+    all_paths = app.openapi()["paths"]
     expected_prefixes = [
         "/api/v1/security",
         "/api/v1/bars",
@@ -429,11 +429,15 @@ def test_full_app_routes_registered():
         "/api/v1/chanlun",
         "/api/v1/announcements",
         "/api/v1/sina/financial-report",
-        "/ws/realtime",
+        "/api/v1/backtest/independent",
+        "/api/v1/backtest/us-bars",
     ]
     for prefix in expected_prefixes:
         matched = any(prefix in p for p in all_paths)
         assert matched, f"Expected route with prefix '{prefix}' not found in {all_paths}"
+    assert app.url_path_for("realtime_websocket", symbol="SH:512890") == (
+        "/api/v1/ws/realtime/SH:512890"
+    )
 
 
 def test_openapi_schema_generated():

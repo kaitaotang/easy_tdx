@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 __all__ = [
     "BacktestRequest",
@@ -27,8 +28,14 @@ __all__ = [
     "SavedStrategyListResponse",
     "MultiStrategyItem",
     "MultiStrategyBacktestRequest",
+    "IndependentComparisonRequest",
     "serialize_result",
 ]
+
+
+SYMBOL_PATTERN = (
+    r"^(?:(?:SZ|SH|BJ):(?:\d{6}|[Hh]\d{5})|US_STOCK:[A-Za-z]{1,5}|HK_MAIN_BOARD:\d{5})$"
+)
 
 
 # ── 请求模型 ───────────────────────────────────────────────────────────────────
@@ -47,9 +54,9 @@ class BacktestRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict, description="策略参数")
     cash: float = Field(default=1_000_000.0, gt=0, description="初始资金")
     commission: float = Field(default=0.0003, ge=0, le=0.01, description="佣金费率")
-    min_commission: float = Field(default=5.0, ge=0, description="单笔最低佣金")
-    stamp_tax: float = Field(default=0.001, ge=0, le=0.01, description="印花税（卖出）")
-    slippage: float = Field(default=0.0, ge=0, le=0.05, description="滑点费率")
+    min_commission: float | None = Field(default=None, ge=0, description="单笔最低佣金")
+    stamp_tax: float | None = Field(default=None, ge=0, le=0.01, description="印花税（卖出）")
+    slippage: float = Field(default=0.0, ge=0, le=0.05, description="每股滑点金额")
     execution: Literal["next_open", "next_close"] = Field(
         default="next_open", description="成交模式"
     )
@@ -64,7 +71,7 @@ class BacktestRequest(BaseModel):
     # 数据来源 B：按标的取行情
     symbol: str | None = Field(
         default=None,
-        pattern=r"^(SZ|SH|BJ):(\d{6}|[Hh]\d{5})$",
+        pattern=SYMBOL_PATTERN,
         description="标的代码，格式 市场:代码，如 SZ:000001 或 SH:H30269（指数）",
     )
     category: Literal["DAY", "WEEK", "MONTH", "MIN_5", "MIN_15", "MIN_30", "MIN_60"] = Field(
@@ -86,10 +93,15 @@ class BacktestRequest(BaseModel):
         description="可选的股息参考标的 OHLCV（例如 ETF 512890 对应指数 H30269）",
     )
     dividend_source: str | None = Field(
-        default=None, max_length=80, description="股息率来源说明",
+        default=None,
+        max_length=80,
+        description="股息率来源说明",
     )
     dividend_yield_pct: float | None = Field(
-        default=None, ge=0, le=100, description="可选的当前参考股息率（百分比）",
+        default=None,
+        ge=0,
+        le=100,
+        description="可选的当前参考股息率（百分比）",
     )
 
     @model_validator(mode="after")
@@ -110,8 +122,8 @@ class PortfolioBacktestRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict, description="策略参数")
     cash: float = Field(default=1_000_000.0, gt=0, description="组合总资金")
     commission: float = Field(default=0.0003, ge=0, le=0.01)
-    min_commission: float = Field(default=5.0, ge=0)
-    stamp_tax: float = Field(default=0.001, ge=0, le=0.01)
+    min_commission: float | None = Field(default=None, ge=0)
+    stamp_tax: float | None = Field(default=None, ge=0, le=0.01)
     slippage: float = Field(default=0.0, ge=0, le=0.05)
     execution: Literal["next_open", "next_close"] = Field(default="next_open")
     stocks: list[str] = Field(
@@ -158,7 +170,7 @@ class OptimizeBacktestRequest(BaseModel):
     ohlcv: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
 
     # 数据来源 B：按标的取行情
-    symbol: str | None = Field(default=None, pattern=r"^(SZ|SH|BJ):\d{6}$")
+    symbol: str | None = Field(default=None, pattern=SYMBOL_PATTERN)
     category: Literal["DAY", "WEEK", "MONTH", "MIN_5", "MIN_15", "MIN_30", "MIN_60"] = Field(
         default="DAY"
     )
@@ -198,7 +210,7 @@ class OptimizeAllBacktestRequest(BaseModel):
     ohlcv: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
 
     # 数据来源 B：按标的取行情
-    symbol: str | None = Field(default=None, pattern=r"^(SZ|SH|BJ):\d{6}$")
+    symbol: str | None = Field(default=None, pattern=SYMBOL_PATTERN)
     category: Literal["DAY", "WEEK", "MONTH", "MIN_5", "MIN_15", "MIN_30", "MIN_60"] = Field(
         default="DAY"
     )
@@ -396,28 +408,60 @@ class SavedStrategyListResponse(BaseModel):
 
 
 class MultiStrategyItem(BaseModel):
-    """多策略组合回测的单条策略槽位。
-
-    每条 = 一个策略 + 它的参数 + 它要跑的原标的 + 日期范围。资金由请求体的
-    ``cash`` 统一给出，引擎按策略数均分到各条。
-    """
+    """策略、参数、标的与行情区间。"""
 
     strategy: str = Field(..., description="策略名（注册表 key，如 ma_cross）")
     strategy_label: str = Field(default="", description="策略展示名（用于结果 key）")
     params: dict[str, Any] = Field(default_factory=dict)
     symbol: str = Field(
         ...,
-        pattern=r"^(?:(?:SZ|SH|BJ):(\d{6}|[Hh]\d{5})|US_STOCK:[A-Za-z]{1,5}|HK_MAIN_BOARD:\d{5})$",
-        description=(
-            '标的完整代码，如 "SH:601088"、"US_STOCK:SCHD" 或 '
-            '"HK_MAIN_BOARD:00700"'
-        ),
+        pattern=SYMBOL_PATTERN,
+        description=('标的完整代码，如 "SH:601088"、"US_STOCK:SCHD" 或 "HK_MAIN_BOARD:00700"'),
     )
     category: Literal["DAY", "WEEK", "MONTH", "MIN_5", "MIN_15", "MIN_30", "MIN_60"] = Field(
         default="DAY"
     )
     start_date: str | None = Field(default=None, description="开始日期 YYYY-MM-DD（可选过滤）")
     end_date: str | None = Field(default=None, description="结束日期 YYYY-MM-DD（可选过滤）")
+
+    @model_validator(mode="after")
+    def _check_dates(self) -> MultiStrategyItem:
+        start = date.fromisoformat(self.start_date) if self.start_date else None
+        end = date.fromisoformat(self.end_date) if self.end_date else None
+        if start and end and start >= end:
+            raise ValueError("开始日期须早于结束日期")
+        self.start_date = start.isoformat() if start else None
+        self.end_date = end.isoformat() if end else None
+        self.symbol = self.symbol.upper()
+        return self
+
+
+class IndependentItem(MultiStrategyItem):
+    """Reject per-item capital or weights to keep all comparisons equivalent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IndependentComparisonRequest(BaseModel):
+    """Each strategy receives a fresh account using the same quotes."""
+
+    model_config = ConfigDict(extra="forbid")
+    items: list[IndependentItem] = Field(min_length=1, max_length=20)
+    cash_per_strategy: float = Field(default=1_000_000.0, gt=0, allow_inf_nan=False)
+    commission: float = Field(default=0.0003, ge=0, le=0.01)
+    min_commission: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    stamp_tax: float | None = Field(default=None, ge=0, le=0.01)
+    slippage: float = Field(default=0, ge=0, le=0.05)
+    execution: Literal["next_open", "next_close"] = "next_open"
+    walk_forward: bool = True
+
+    @model_validator(mode="after")
+    def _same_data(self) -> IndependentComparisonRequest:
+        if len({(s.symbol, s.start_date, s.end_date) for s in self.items}) != 1:
+            raise ValueError("独立对比需要同一标的、同一起止日期")
+        if any(s.category != "DAY" for s in self.items):
+            raise ValueError("独立对比仅使用日线，每个策略独立使用完整本金，不设置权重")
+        return self
 
 
 class MultiStrategyBacktestRequest(BaseModel):
@@ -432,8 +476,8 @@ class MultiStrategyBacktestRequest(BaseModel):
     )
     cash: float = Field(default=1_000_000.0, gt=0, description="组合总资金（均分给各策略）")
     commission: float = Field(default=0.0003, ge=0, le=0.01)
-    min_commission: float = Field(default=5.0, ge=0)
-    stamp_tax: float = Field(default=0.001, ge=0, le=0.01)
+    min_commission: float | None = Field(default=None, ge=0)
+    stamp_tax: float | None = Field(default=None, ge=0, le=0.01)
     slippage: float = Field(default=0.0, ge=0, le=0.05)
     execution: Literal["next_open", "next_close"] = Field(default="next_open")
 

@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 
-from easy_tdx.web.convert import category_from_str, ex_market_from_str
+from easy_tdx.web.convert import ex_market_from_str
 from easy_tdx.web.deps import get_ex_client
 from easy_tdx.web.schemas import DataFrameResponse
 

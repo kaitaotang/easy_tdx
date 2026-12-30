@@ -142,7 +142,9 @@ class PerformanceAnalyzer:
             calmar = 0.0
 
         # 交易统计
-        sell_trades = self._trades[self._trades["direction"] == "SELL"]
+        sell_trades = self._trades[
+            (self._trades["direction"] == "SELL") & ~self._trades["rejected"].astype(bool)
+        ]
         win_trades_mask = sell_trades["pnl"] > 0
         lose_trades_mask = sell_trades["pnl"] <= 0
 
@@ -325,21 +327,13 @@ class PerformanceAnalyzer:
         if len(drawdown) == 0:
             return 0
 
-        max_dd_idx: int = int(np.argmax(drawdown))
-        max_dd_value = drawdown[max_dd_idx]
-
-        # 如果没有回撤，返回 0
-        if max_dd_value == 0:
-            return 0
-
-        # 找到回撤前的高点
-        peak_idx: int = max_dd_idx
-        for i in range(max_dd_idx - 1, -1, -1):
-            if total[i] > total[max_dd_idx]:
-                peak_idx = i
-                break
-
-        return int(max_dd_idx - peak_idx)
+        # Use the same relative drawdown as max_drawdown and the most recent
+        # actual high-water mark, not the first bar higher than the trough.
+        peaks = np.maximum.accumulate(total)
+        ratios = np.divide(drawdown, peaks, out=np.zeros_like(peaks, dtype=float), where=peaks > 0)
+        trough = int(np.argmax(ratios))
+        highs = np.flatnonzero(total[: trough + 1] == peaks[trough])
+        return trough - int(highs[-1]) if len(highs) else 0
 
     def _empty_metrics(self) -> dict[str, float]:
         """返回全零指标字典（数据不足时的默认返回值）。

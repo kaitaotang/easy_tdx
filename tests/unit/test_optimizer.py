@@ -43,6 +43,17 @@ class TestParamGridOptimizer:
         result = opt.run()
         assert len(result.results) == 6  # 2 × 3
 
+    def test_ma_cross_skips_reversed_periods(self) -> None:
+        """寻优时应跳过 fast >= slow 的无效双均线组合。"""
+        opt = ParamGridOptimizer(
+            strategy_name="ma_cross",
+            param_grid={"fast": [10, 30], "slow": [20, 30]},
+            df=_make_df(),
+        )
+        result = opt.run()
+
+        assert {tuple(r.params.values()) for r in result.results} == {(10, 20), (10, 30)}
+
     def test_results_sorted_by_return_descending(self) -> None:
         """结果应按 total_return 降序排列。"""
         opt = ParamGridOptimizer(
@@ -79,7 +90,7 @@ class TestParamGridOptimizer:
         assert result.heatmap["y_name"] == "slow"
         assert len(result.heatmap["x"]) == 3
         assert len(result.heatmap["y"]) == 3
-        assert len(result.heatmap["data"]) == 9  # 3×3
+        assert len(result.heatmap["data"]) == 7  # 跳过 (20,15) 和 (20,20)
 
     def test_no_heatmap_for_single_param(self) -> None:
         """1 参数时 heatmap 应为 None。"""

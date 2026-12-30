@@ -8,6 +8,7 @@ import { useRouter } from 'vue-router'
 
 import EquityChart from '../components/EquityChart.vue'
 import GradeDetails from '../components/GradeDetails.vue'
+import IndependentComparison from '../components/IndependentComparison.vue'
 import KlineChart from '../components/KlineChart.vue'
 import MetricTable from '../components/MetricTable.vue'
 import PortfolioCompareChart from '../components/PortfolioCompareChart.vue'
@@ -40,11 +41,10 @@ const renameName = ref('')
 const renameLoading = ref(false)
 const renameNameRef = ref<HTMLInputElement | null>(null)
 
-// ── Tab 分类：单标的 / 组合 ────────────────────────────────────────────────────
-// single tab = kind='single'；combo tab = kind='portfolio' | 'multi'
-// 默认进单标的；组合回测按钮仅在 single tab 显示（组合策略无法再被组合）
-type TabKey = 'single' | 'combo'
-const activeTab = ref<TabKey>('single')
+type TabKey = 'independent' | 'single' | 'combo'
+const activeTab = ref<TabKey>('independent')
+const comparison = ref<InstanceType<typeof IndependentComparison> | null>(null)
+const libraryReady = ref(false)
 
 const singleStrategies = computed(() => strategies.value.filter((s) => s.kind === 'single'))
 const comboStrategies = computed(() => strategies.value.filter((s) => s.kind !== 'single'))
@@ -57,7 +57,8 @@ function switchTab(tab: TabKey) {
 }
 
 const visibleStrategies = computed(() =>
-  activeTab.value === 'single' ? singleStrategies.value : comboStrategies.value,
+  activeTab.value === 'independent' ? [] :
+    activeTab.value === 'single' ? singleStrategies.value : comboStrategies.value,
 )
 
 // ── 保存组合弹窗 ─────────────────────────────────────────────────────────────
@@ -132,6 +133,51 @@ function normalizeSymbol(raw: string): string {
   }
   if (isIndexCode(value)) return `SH:${value.toUpperCase()}`
   return `${detectMarket(value)}:${value}`
+}
+
+function comparisonItems(entries: SavedStrategy[]): MultiStrategyItem[] {
+  const items = entries.flatMap((s): MultiStrategyItem[] => {
+    if (s.kind === 'multi' && Array.isArray(s.context.items)) return s.context.items
+    if (s.kind !== 'single' || typeof s.context.symbol !== 'string') return []
+    return [{
+      strategy: s.strategy, params: s.params, symbol: s.context.symbol,
+      category: s.context.category as MultiStrategyItem['category'],
+      start_date: s.context.start_date as string | undefined,
+    }]
+  })
+  if (!items.length || items.some(i => !i?.strategy || typeof i.symbol !== 'string'
+      || !i.symbol.trim() || (i.category && i.category !== 'DAY'))) return []
+  const normalized = items.map(i => ({ ...i, symbol: normalizeSymbol(i.symbol) }))
+  return normalized.every(i => i.symbol === normalized[0].symbol) ? normalized : []
+}
+
+// 优先使用组合内实际保存的参数。没有同标的组合时，汇集该标的的单条策略。
+const presets = computed(() => {
+  const groups = comboStrategies.value
+    .map(s => ({ name: s.name, items: comparisonItems([s]) }))
+    .filter(group => group.items.length)
+  const covered = new Set(groups.map(g => g.items[0].symbol))
+  const singles = new Map<string, MultiStrategyItem[]>()
+  for (const entry of singleStrategies.value) {
+    const [item] = comparisonItems([entry])
+    if (!item || covered.has(item.symbol)) continue
+    if (!singles.has(item.symbol)) singles.set(item.symbol, [])
+    singles.get(item.symbol)!.push(item)
+  }
+  for (const [name, items] of singles) groups.push({ name, items })
+  return groups
+})
+
+async function openComparison(entries: SavedStrategy[]) {
+  const items = comparisonItems(entries)
+  if (!items.length) {
+    error.value = '请勾选同一标的的日线策略。'
+    return
+  }
+  error.value = ''
+  switchTab('independent')
+  await nextTick()
+  comparison.value?.loadItems(items)
 }
 
 /** 组合回测：把勾选的策略组装成 MultiStrategyItem[]，各跑原标的，资金均分。 */
@@ -257,7 +303,7 @@ async function onLoadMulti(s: SavedStrategy) {
   }
   if (!confirm(
     `载入「${s.name}」并用今天（${isoToday()}）重跑 ${rawItems.length} 个策略？\n\n` +
-    `结果区会显示截至今天的策略信号（"哪些该买/该卖"）。`,
+    `此操作会将组合总资金按策略等分并汇总净值。如需每条策略各用完整本金，请选择「独立对比」。`,
   )) return
   const today = isoToday()
   const items = rawItems.map((it) => ({
@@ -285,6 +331,8 @@ async function load() {
   try {
     const resp = await fetchSavedStrategies()
     strategies.value = resp.strategies
+    await store.loadStrategies()
+    libraryReady.value = true
   } catch (e) {
     error.value = formatError(e)
   } finally {
@@ -689,10 +737,18 @@ const comboGrade = computed(() =>
         <button
           v-if="activeTab === 'single'"
           class="primary sm"
+          :disabled="!selectedStrategies.length || !libraryReady"
+          @click="openComparison(selectedStrategies)"
+        >
+          独立对比（{{ selectedStrategies.length }}）
+        </button>
+        <button
+          v-if="activeTab === 'single'"
+          class="ghost sm"
           :disabled="selectedStrategies.length === 0 || store.multiStrategyRunning"
           @click="onComboBacktest"
         >
-          {{ store.multiStrategyRunning ? '组合回测中…' : `组合回测（${selectedStrategies.length}）` }}
+          {{ store.multiStrategyRunning ? '组合回测中…' : '等分资金做组合' }}
         </button>
         <button
           v-if="activeTab === 'single' && selectedStrategies.length > 0"
@@ -711,6 +767,12 @@ const comboGrade = computed(() =>
     <nav class="tabs" role="tablist">
       <button
         role="tab"
+        :aria-selected="activeTab === 'independent'"
+        :class="['tab', { active: activeTab === 'independent' }]"
+        @click="switchTab('independent')"
+      >独立对比</button>
+      <button
+        role="tab"
         :aria-selected="activeTab === 'single'"
         :class="['tab', { active: activeTab === 'single' }]"
         @click="switchTab('single')"
@@ -727,18 +789,26 @@ const comboGrade = computed(() =>
       </button>
     </nav>
 
-    <div v-if="error || store.error" class="error-banner">⚠ {{ error || store.error }}</div>
+    <div v-if="error || (activeTab !== 'independent' && store.error)" class="error-banner">
+      ⚠ {{ error || store.error }}
+    </div>
+    <IndependentComparison
+      v-if="libraryReady"
+      v-show="activeTab === 'independent'"
+      ref="comparison"
+      :presets="presets"
+    />
 
-    <div v-if="!loading && visibleStrategies.length === 0 && !error" class="placeholder">
+    <div v-if="activeTab !== 'independent' && !loading && !visibleStrategies.length && !error" class="placeholder">
       <p>{{ activeTab === 'single' ? '还没有保存的单标的策略。' : '还没有保存的组合策略。' }}</p>
       <p class="hint">
         <template v-if="activeTab === 'single'">
           在「单标的回测」跑出满意结果后，点结果区的「保存策略」即可收藏到这里。
-          勾选多个单标的策略还能做「组合回测」。
+          同一标的的多条日线策略可分别用完整本金做「独立对比」。
         </template>
         <template v-else>
-          勾选多个单标的策略 → 点「组合回测」→ 跑出结果后点「💾 保存为组合」，
-          即可在这里看到。下次点「↻ 重跑到今天」即可获取最新策略信号。
+          在单标的页勾选策略并点「等分资金做组合」，跑出结果后点「保存为组合」，
+          即可在这里看到。下次点「重跑组合」即可获取最新策略信号。
         </template>
       </p>
     </div>
@@ -758,7 +828,7 @@ const comboGrade = computed(() =>
           <label
             v-if="s.kind !== 'multi'"
             class="select-box"
-            :title="s.context?.symbol ? '加入组合回测' : '组合策略暂不支持组合回测'"
+            :title="s.context?.symbol ? '选择策略' : '组合策略暂不支持组合回测'"
           >
             <input
               type="checkbox"
@@ -809,12 +879,18 @@ const comboGrade = computed(() =>
           <span class="created">{{ createdShort(s) }}</span>
           <span class="actions">
             <button
+              v-if="s.kind === 'multi' && comparisonItems([s]).length"
+              class="primary sm"
+              :disabled="!libraryReady"
+              @click="openComparison([s])"
+            >独立对比</button>
+            <button
               v-if="s.kind === 'multi'"
               class="rerun-btn sm"
               :disabled="store.multiStrategyRunning"
               @click="onLoadMulti(s)"
             >
-              {{ store.multiStrategyRunning ? '重跑中…' : '↻ 重跑到今天' }}
+              {{ store.multiStrategyRunning ? '重跑中…' : '重跑组合' }}
             </button>
             <button v-else class="primary sm" @click="onLoad(s)">载入</button>
             <button
@@ -919,7 +995,7 @@ const comboGrade = computed(() =>
 
     <!-- 多策略组合回测结果（复用组合页图表组件） -->
     <section
-      v-if="store.multiStrategyResult || store.multiStrategyRunning"
+      v-if="activeTab !== 'independent' && (store.multiStrategyResult || store.multiStrategyRunning)"
       ref="comboResultRef"
       class="combo-result"
     >
@@ -1487,7 +1563,7 @@ const comboGrade = computed(() =>
 /* 卡片网格 */
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
   gap: 14px;
 }
 .card {
@@ -1627,6 +1703,8 @@ const comboGrade = computed(() =>
 }
 .card-foot {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
   margin-top: auto;
@@ -1639,6 +1717,7 @@ const comboGrade = computed(() =>
 }
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .sm {
@@ -2254,6 +2333,10 @@ const comboGrade = computed(() =>
   .insight-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
+  .strategies-view { padding: 12px; }
+  .page-header, .header-actions { flex-wrap: wrap; gap: 8px; }
+  .tab { padding: 8px 10px; }
+  .tabs { overflow-x: auto; white-space: nowrap; }
   .combo-result-header,
   .signal-hero { flex-direction: column; }
   .combo-result-header { padding: 18px; }

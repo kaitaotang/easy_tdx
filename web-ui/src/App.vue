@@ -63,4 +63,10 @@
   flex: 1;
   overflow: hidden;
 }
+@media (max-width: 700px) {
+  .app-header { height: auto; padding: 8px 12px; gap: 6px; flex-direction: column; align-items: stretch; }
+  .app-header h1 { font-size: 14px; }
+  .app-nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px 8px; }
+  .app-nav a { color: var(--text-muted); font-size: 12px; text-align: center; white-space: nowrap; }
+}
 </style>

@@ -145,10 +145,11 @@ class ParamGridOptimizer:
         df: pd.DataFrame,
         cash: float = 1_000_000.0,
         commission: float = 0.0003,
-        min_commission: float = 5.0,
-        stamp_tax: float = 0.001,
+        min_commission: float | None = None,
+        stamp_tax: float | None = None,
         slippage: float = 0.0,
         execution: str = "next_open",
+        symbol: str | None = None,
     ) -> None:
         size = 1
         for vals in param_grid.values():
@@ -167,6 +168,7 @@ class ParamGridOptimizer:
         self._stamp_tax = stamp_tax
         self._slippage = slippage
         self._execution = execution
+        self._symbol = symbol
 
     def run(self) -> OptimizeResult:
         """执行网格寻优，返回排序后的结果。"""
@@ -180,11 +182,19 @@ class ParamGridOptimizer:
         results: list[GridPointResult] = []
         for combo in itertools.product(*value_lists):
             params = dict(zip(param_names, combo, strict=True))
+            if (
+                self._strategy_name in {"ma_cross", "ema_cross"}
+                and "fast" in params
+                and "slow" in params
+                and params["fast"] >= params["slow"]
+            ):
+                continue
             try:
                 # 寻优时跳过参数范围检查——探索超范围值是寻优的目的
                 strategy = entry.build(params, skip_bounds=True)
                 engine = BacktestEngine(
                     strategy=strategy,
+                    symbol=self._symbol,
                     cash=self._cash,
                     commission=self._commission,
                     min_commission=self._min_commission,

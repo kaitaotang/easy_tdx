@@ -296,9 +296,7 @@ class TestMultiStrategyEngine:
 
     def test_buy_trade_contains_past_only_volatility_diagnostic(self) -> None:
         """预热后的 BUY 成交应附带当时可知的 ATR%、分位和波动区间。"""
-        slot = StrategySlot(
-            "A", "SH:601088", LateBuyStrategy(), _make_df(120, seed=31)
-        )
+        slot = StrategySlot("A", "SH:601088", LateBuyStrategy(), _make_df(120, seed=31))
         result = MultiStrategyEngine([slot], total_cash=500_000).run()
         trades = result.individual_results["A@SH:601088"].trades
         buy = trades.loc[trades["direction"] == "BUY"].iloc[0]

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import date
 from typing import Any
 
 import pandas as pd
@@ -19,6 +21,7 @@ from fastapi import APIRouter, Depends
 from easy_tdx.web.backtest_schemas import (
     BacktestRequest,
     BacktestResultResponse,
+    IndependentComparisonRequest,
     MultiStrategyBacktestRequest,
     OptimizeAllBacktestRequest,
     OptimizeAllRankEntry,
@@ -34,6 +37,7 @@ from easy_tdx.web.backtest_schemas import (
 )
 from easy_tdx.web.deps import get_client, get_optional_ex_client, get_optional_mac_client
 from easy_tdx.web.task_runner import get_runner
+from easy_tdx.web.us_history import US_BASIS, us_daily_bars
 
 router = APIRouter(tags=["backtest"])
 
@@ -49,6 +53,52 @@ async def list_strategies() -> StrategySchemaResponse:
     entries = get_registry().all()
     schemas = [e.to_schema() for e in entries]
     return StrategySchemaResponse(strategies=schemas, count=len(schemas))
+
+
+@router.get("/backtest/us-bars")
+async def adjusted_us_bars(
+    code: str, start_date: str | None = None, end_date: str | None = None
+) -> dict[str, Any]:
+    """已收盘美股日线。复权因子包含现金分红，不再另计分红。"""
+    bars = await us_daily_bars(code, start_date, end_date)
+    return serialize_result(
+        {"data": bars.to_dict("records"), "count": len(bars), "source": US_BASIS}
+    )
+
+
+@router.post("/backtest/independent")
+async def independent_comparison(
+    req: IndependentComparisonRequest,
+    client: Any = Depends(get_client),
+    ex_client: Any = Depends(get_optional_ex_client),
+    mac_client: Any = Depends(get_optional_mac_client),
+) -> dict[str, Any]:
+    """同一标的的独立全本金对比，不创建组合、不写入策略库。"""
+    from easy_tdx.backtest.independent import compare_strategies
+
+    slots = await _fetch_multi_strategy_bars(
+        client, req.items, ex_client, mac_client, adjust_us=True
+    )
+    first = slots[0]
+    strategies = [
+        (slot.label, item.strategy, slot.strategy)
+        for slot, item in zip(slots, req.items, strict=True)
+    ]
+    result = await asyncio.to_thread(
+        compare_strategies,
+        first.df,
+        first.symbol,
+        strategies,
+        cash=req.cash_per_strategy,
+        commission=req.commission,
+        min_commission=req.min_commission,
+        stamp_tax=req.stamp_tax,
+        slippage=req.slippage,
+        execution=req.execution,
+        validate=req.walk_forward,
+        price_basis=first.price_basis,
+    )
+    return serialize_result(result)
 
 
 # ── 同步回测（内联数据） ───────────────────────────────────────────────────────
@@ -198,23 +248,15 @@ async def run_multi_strategy_backtest_async(
 ) -> TaskSubmitResponse:
     """提交多策略组合回测后台任务（资金分仓 / 并行制）。
 
-    勾选 N 个策略，各自在原标的（取最新行情）上独立回测，各拿总资金 1/N。
-    单个策略取数失败则跳过（不中断整组），全部失败返回 400。结果为
+    按策略数等分总资金，任何策略缺失时拒绝整组请求，避免改变资金比例。结果为
     MultiStrategyResult（结构同 PortfolioResult），通过 GET /backtest/tasks/{task_id} 轮询。
     A 股行情与单标的 /bars 共用 MAC 优先、标准 TDX 兜底的数据路径。
     """
-    slots = await _fetch_multi_strategy_bars(client, req.items, ex_client, mac_client)
-    if not slots:
-        has_extended_market = any(
-            str(item.symbol).split(":", 1)[0].upper() in {"US_STOCK", "HK_MAIN_BOARD"}
-            for item in req.items
-        )
-        if has_extended_market and ex_client is None:
-            raise ValueError(
-                "组合包含美股或港股，但扩展市场行情客户端未启用；"
-                "请使用 easy-tdx serve --ex 重启服务后再重跑"
-            )
-        raise ValueError("所有策略槽位均未取到有效行情数据")
+    slots = await _fetch_multi_strategy_bars(
+        client, req.items, ex_client, mac_client, adjust_us=True
+    )
+    if len(slots) != len(req.items):
+        raise ValueError("部分策略未取到行情，未调整原仓位")
 
     snapshot = req.model_copy()
     description = f"多策略组合 | {len(slots)}个策略"
@@ -327,6 +369,7 @@ def _run_backtest(df: pd.DataFrame, req: BacktestRequest) -> dict[str, Any]:
 
     engine = BacktestEngine(
         strategy=strategy,
+        symbol=req.symbol,
         cash=req.cash,
         commission=req.commission,
         min_commission=req.min_commission,
@@ -343,6 +386,11 @@ def _run_backtest(df: pd.DataFrame, req: BacktestRequest) -> dict[str, Any]:
         dividend_source=req.dividend_source,
         dividend_yield_pct=req.dividend_yield_pct,
     )
+    result.config.update(strategy=req.strategy, params=strategy.p, category=req.category)
+    if req.symbol and req.category == "DAY":
+        from easy_tdx.backtest.independent import update_daily_performance
+
+        update_daily_performance(result)
     return serialize_result(result)
 
 
@@ -360,7 +408,9 @@ def _ohlcv_to_df(records: list[dict[str, Any]]) -> pd.DataFrame:
     if len(df) < 2:
         raise ValueError(f"ohlcv 至少需要 2 根 K 线，当前 {len(df)} 根")
     # 确保 datetime 是真正的时间类型（容忍字符串/数值输入）
-    if not pd.api.types.is_datetime64_any_dtype(df["datetime"]):
+    if pd.api.types.is_numeric_dtype(df["datetime"]):
+        df["datetime"] = pd.to_datetime(df["datetime"].astype(str), format="%Y%m%d")
+    elif not pd.api.types.is_datetime64_any_dtype(df["datetime"]):
         df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
     return df
 
@@ -377,6 +427,9 @@ async def _fetch_bars(
     from easy_tdx.web.convert import category_from_str, market_from_str
 
     market_str, code = symbol.split(":", 1)
+    if market_str == "US_STOCK" and category == "DAY":
+        frame = await us_daily_bars(code)
+        return frame.tail(count).reset_index(drop=True)
     category_value = category_from_str(category)
     if code.upper().startswith("H") and len(code) == 6:
         # 通达信指数（如 H30269）必须走指数报文；股票报文会返回空数据或错位。
@@ -516,38 +569,106 @@ async def _fetch_multi_strategy_bars(
     items: list[Any],
     ex_client: Any | None = None,
     mac_client: Any | None = None,
+    *,
+    adjust_us: bool = False,
 ) -> list[Any]:
     """逐个策略槽位取行情 + 构造策略实例，组装 StrategySlot 列表（async）。
 
     每条 item 自带 symbol（如 "SH:601088" 或 "US_STOCK:SCHD"）、category、
     start/end_date、strategy+params。A 股优先走 MAC 客户端（与 /bars 单标的
     行情路径一致），不可用时回退标准客户端；扩展市场走 ex_client。
-    单条取数或策略构造失败则跳过（不中断整组）。返回的 StrategySlot 已绑定好策略
-    实例与 df，可直接交给后台线程跑引擎（避免把 async client 带进线程）。
+    一条失败则中止，防止静默重新分配资金。Web 日线回测统一使用美股复权数据。
     """
     from easy_tdx.backtest.multi_strategy_engine import StrategySlot
     from easy_tdx.backtest.strategies import get_registry
-    from easy_tdx.web.convert import category_from_str, market_from_str
 
     registry = get_registry()
     slots: list[StrategySlot] = []
+    quotes: dict[tuple[Any, ...], tuple[pd.DataFrame, str]] = {}
+    labels: set[tuple[str, str]] = set()
     for item in items:
-        # 1. 解析策略（未知策略跳过）
         try:
             entry = registry.get(item.strategy)
-        except KeyError:
-            continue
-        # 2. 逐页取行情（覆盖 start_date，最多 10 页）
-        market_str, code = item.symbol.split(":", 1)
-        is_ex_market = market_str in {"US_STOCK", "HK_MAIN_BOARD"}
-        is_index = code.upper().startswith("H") and len(code) == 6
-        page_size = 700 if is_ex_market else 800
-        frames: list[pd.DataFrame] = []
-        for page in range(10):
-            try:
-                if is_ex_market:
-                    if ex_client is None:
-                        break
+        except KeyError as exc:
+            raise ValueError(str(exc)) from exc
+        strategy = entry.build(item.params)
+        symbol = item.symbol
+        key = (symbol, item.category, item.start_date, item.end_date)
+        market_str, code = symbol.split(":", 1)
+        label = item.strategy_label or entry.label
+        suffix = 1
+        base_label = label
+        while (label, symbol) in labels:
+            suffix += 1
+            label = f"{base_label} #{suffix}"
+        labels.add((label, symbol))
+        us = adjust_us and market_str == "US_STOCK" and item.category == "DAY"
+        if key not in quotes:
+            if us:
+                df = await us_daily_bars(code, item.start_date, item.end_date)
+                basis = US_BASIS
+            else:
+                df, basis = await _slot_prices(client, item, ex_client, mac_client)
+            if len(df) < 2:
+                raise ValueError(f"{symbol} 行情不足两根，请检查日期范围")
+            quotes[key] = (df, basis)
+        df, basis = quotes[key]
+        slots.append(StrategySlot(label, symbol, strategy, df, price_basis=basis))
+    return slots
+
+
+async def _slot_prices(
+    client: Any, item: Any, ex_client: Any, mac_client: Any
+) -> tuple[pd.DataFrame, str]:
+    from easy_tdx.web.convert import category_from_str, market_from_str
+
+    market_str, code = item.symbol.split(":", 1)
+    is_ex_market = market_str in {"US_STOCK", "HK_MAIN_BOARD"}
+    is_index = code.upper().startswith("H") and len(code) == 6
+    page_size = 700 if is_ex_market else 800
+    frames: list[pd.DataFrame] = []
+    basis = "通达信行情（未复权）"
+    if is_ex_market:
+        basis = "通达信扩展行情（未复权）"
+    elif is_index:
+        basis = "通达信指数"
+    for page in range(10):
+        try:
+            if is_ex_market:
+                if ex_client is None:
+                    break
+                from easy_tdx.mac.enums import Period
+                from easy_tdx.web.convert import ex_market_from_str
+
+                period_map = {
+                    "DAY": Period.DAILY,
+                    "WEEK": Period.WEEKLY,
+                    "MONTH": Period.MONTHLY,
+                    "MIN_1": Period.MIN_1,
+                    "MIN_5": Period.MIN_5,
+                    "MIN_15": Period.MIN_15,
+                    "MIN_30": Period.MIN_30,
+                    "MIN_60": Period.MIN_60,
+                }
+                page_df = await ex_client.goods_kline(
+                    market=ex_market_from_str(market_str),
+                    code=code,
+                    period=period_map[item.category],
+                    start=page * page_size,
+                    count=page_size,
+                )
+            elif is_index:
+                try:
+                    page_df = await client.get_index_bars(
+                        market_from_str(market_str),
+                        code.upper(),
+                        category_from_str(item.category),
+                        page * page_size,
+                        page_size,
+                    )
+                except Exception:
+                    page_df = pd.DataFrame()
+                if (page_df is None or len(page_df) == 0) and ex_client is not None:
                     from easy_tdx.mac.enums import Period
                     from easy_tdx.web.convert import ex_market_from_str
 
@@ -555,86 +676,72 @@ async def _fetch_multi_strategy_bars(
                         "DAY": Period.DAILY,
                         "WEEK": Period.WEEKLY,
                         "MONTH": Period.MONTHLY,
-                        "MIN_1": Period.MIN_1,
                         "MIN_5": Period.MIN_5,
                         "MIN_15": Period.MIN_15,
                         "MIN_30": Period.MIN_30,
                         "MIN_60": Period.MIN_60,
                     }
                     page_df = await ex_client.goods_kline(
-                        market=ex_market_from_str(market_str),
-                        code=code,
-                        period=period_map[item.category],
-                        start=page * page_size,
-                        count=page_size,
+                        ex_market_from_str("CSI_INDEX"),
+                        code.upper(),
+                        period_map[item.category],
+                        page * page_size,
+                        page_size,
                     )
-                elif is_index:
+            else:
+                # /bars 已迁移到 MAC 协议并支持复权；组合重跑也必须复用
+                # 同一行情源。旧版本这里只调用标准 TDX 客户端，标准客户端
+                # 未连接或对部分 ETF 返回空数据时会把所有槽位静默跳过。
+                if mac_client is not None and (not frames or basis == "通达信 MAC 前复权"):
+                    from easy_tdx.mac.enums import Adjust
+                    from easy_tdx.web.convert import (
+                        market_value_from_str,
+                        period_times_from_category,
+                    )
+
                     try:
-                        page_df = await client.get_index_bars(
-                            market_from_str(market_str),
-                            code.upper(),
-                            category_from_str(item.category),
-                            page * page_size,
-                            page_size,
+                        period, times = period_times_from_category(category_from_str(item.category))
+                        # The MAC client paginates internally. Its local QFQ fallback
+                        # must see the *entire* daily series to anchor all dividends
+                        # consistently, including when only the oldest page is invalid.
+                        count = page_size
+                        if item.category == "DAY" and item.start_date:
+                            days = (date.today() - date.fromisoformat(item.start_date)).days + 1
+                            count = min(8000, max(page_size, days))
+                        page_df = await mac_client.get_stock_kline(
+                            market_value_from_str(market_str),
+                            code,
+                            period,
+                            start=page * page_size,
+                            count=count,
+                            times=times,
+                            adjust=Adjust.QFQ,
                         )
-                    except Exception:
-                        page_df = pd.DataFrame()
-                    if (page_df is None or len(page_df) == 0) and ex_client is not None:
-                        from easy_tdx.mac.enums import Period
-                        from easy_tdx.web.convert import ex_market_from_str
-
-                        period_map = {
-                            "DAY": Period.DAILY,
-                            "WEEK": Period.WEEKLY,
-                            "MONTH": Period.MONTHLY,
-                            "MIN_5": Period.MIN_5,
-                            "MIN_15": Period.MIN_15,
-                            "MIN_30": Period.MIN_30,
-                            "MIN_60": Period.MIN_60,
-                        }
-                        page_df = await ex_client.goods_kline(
-                            ex_market_from_str("CSI_INDEX"),
-                            code.upper(),
-                            period_map[item.category],
-                            page * page_size,
-                            page_size,
-                        )
-                else:
-                    # /bars 已迁移到 MAC 协议并支持复权；组合重跑也必须复用
-                    # 同一行情源。旧版本这里只调用标准 TDX 客户端，标准客户端
-                    # 未连接或对部分 ETF 返回空数据时会把所有槽位静默跳过。
-                    if mac_client is not None:
-                        from easy_tdx.mac.enums import Adjust
-                        from easy_tdx.web.convert import (
-                            market_value_from_str,
-                            period_times_from_category,
-                        )
-
-                        try:
-                            period, times = period_times_from_category(
-                                category_from_str(item.category)
-                            )
+                        if (
+                            item.category == "DAY"
+                            and not item.start_date
+                            and page_df is not None
+                            and len(page_df) == count
+                        ):
                             page_df = await mac_client.get_stock_kline(
                                 market_value_from_str(market_str),
                                 code,
                                 period,
-                                page * page_size,
-                                page_size,
-                                times,
+                                start=0,
+                                count=8000,
+                                times=times,
                                 adjust=Adjust.QFQ,
                             )
-                        except Exception:
-                            # MAC 未连接/服务端暂时无响应时，继续尝试标准 TDX。
-                            page_df = pd.DataFrame()
-                        if page_df is None or len(page_df) == 0:
-                            page_df = await client.get_security_bars(
-                                market_from_str(market_str),
-                                code,
-                                category_from_str(item.category),
-                                page * page_size,
-                                page_size,
-                            )
-                    else:
+                        if page_df is not None and not page_df.empty:
+                            basis = "通达信 MAC 前复权"
+                            if item.category == "DAY":
+                                frames.append(page_df)
+                                break
+                    except Exception:
+                        if frames:
+                            raise
+                        page_df = pd.DataFrame()
+                    if not frames and (page_df is None or len(page_df) == 0):
                         page_df = await client.get_security_bars(
                             market_from_str(market_str),
                             code,
@@ -642,50 +749,54 @@ async def _fetch_multi_strategy_bars(
                             page * page_size,
                             page_size,
                         )
-            except Exception:
-                break
-            if page_df is None or len(page_df) == 0:
-                break
-            frames.append(page_df)
-            if item.start_date and len(page_df) > 0:
-                dt_col = "datetime" if "datetime" in page_df.columns else "date"
-                # 标准 TDX 页通常是新→旧，MAC/扩展客户端通常是旧→新；
-                # 取整页最早日期而不是依赖返回顺序，避免翻页提前停止。
-                values = page_df[dt_col]
-                if pd.api.types.is_numeric_dtype(values):
-                    numeric_dates = pd.to_numeric(values, errors="coerce").dropna()
-                    oldest_key = (
-                        int(numeric_dates.min()) if not numeric_dates.empty else None
-                    )
-                    start_key = int(item.start_date.replace("-", ""))
-                    if oldest_key is not None and oldest_key <= start_key:
-                        break
                 else:
-                    oldest = pd.to_datetime(values, errors="coerce").min()
-                    if pd.notna(oldest) and str(oldest)[:10] <= item.start_date:
-                        break
-            if len(page_df) < page_size:
-                break
-        if not frames:
-            continue
-        df = pd.concat(frames, ignore_index=True)
-        if "datetime" not in df.columns and "date" in df.columns:
-            df = df.copy()
-            df["datetime"] = df["date"]
-        df = df.sort_values("datetime").reset_index(drop=True)
-        # 日期范围过滤
-        if item.start_date or item.end_date:
-            df = _filter_df_by_date(df, item.start_date, item.end_date)
-        if len(df) < 2:
-            continue
-        # 3. 构造策略实例（参数非法跳过该条）
-        try:
-            strategy = entry.build(item.params)
-        except ValueError:
-            continue
-        label = item.strategy_label or entry.label
-        slots.append(StrategySlot(label=label, symbol=item.symbol, strategy=strategy, df=df))
-    return slots
+                    page_df = await client.get_security_bars(
+                        market_from_str(market_str),
+                        code,
+                        category_from_str(item.category),
+                        page * page_size,
+                        page_size,
+                    )
+        except Exception as exc:
+            raise ValueError(f"{item.symbol} 第 {page + 1} 页行情读取失败：{exc}") from exc
+        if page_df is None or len(page_df) == 0:
+            break
+        frames.append(page_df)
+        if item.start_date and len(page_df) > 0:
+            dt_col = "datetime" if "datetime" in page_df.columns else "date"
+            # 标准 TDX 页通常是新→旧，MAC/扩展客户端通常是旧→新；
+            # 取整页最早日期而不是依赖返回顺序，避免翻页提前停止。
+            values = page_df[dt_col]
+            if pd.api.types.is_numeric_dtype(values):
+                numeric_dates = pd.to_numeric(values, errors="coerce").dropna()
+                oldest_key = int(numeric_dates.min()) if not numeric_dates.empty else None
+                start_key = int(item.start_date.replace("-", ""))
+                if oldest_key is not None and oldest_key <= start_key:
+                    break
+            else:
+                oldest = pd.to_datetime(values, errors="coerce").min()
+                if pd.notna(oldest) and str(oldest)[:10] <= item.start_date:
+                    break
+        if len(page_df) < page_size:
+            break
+    if not frames:
+        raise ValueError(f"{item.symbol} 未取到行情，请检查标的和行情服务")
+    df = pd.concat(frames, ignore_index=True)
+    if "datetime" not in df.columns and "date" in df.columns:
+        df = df.copy()
+        df["datetime"] = df["date"]
+    if pd.api.types.is_numeric_dtype(df["datetime"]):
+        df["datetime"] = pd.to_datetime(df["datetime"].astype(str), format="%Y%m%d")
+    else:
+        df["datetime"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("datetime").reset_index(drop=True)
+    # 日期范围过滤
+    if item.start_date or item.end_date:
+        df = _filter_df_by_date(df, item.start_date, item.end_date)
+    for column in ("vol", "amount"):
+        if column not in df:
+            df[column] = 0.0
+    return df[["datetime", "open", "high", "low", "close", "vol", "amount"]], basis
 
 
 def _run_multi_strategy_backtest(
@@ -735,6 +846,7 @@ def _run_optimize(df: pd.DataFrame, req: OptimizeBacktestRequest) -> dict[str, A
 
     optimizer = ParamGridOptimizer(
         strategy_name=req.strategy,
+        symbol=req.symbol,
         param_grid=req.param_grid,
         df=df,
         cash=req.cash,
@@ -754,6 +866,7 @@ def _optimize_one_strategy(
     commission: float,
     slippage: float,
     execution: str,
+    symbol: str | None = None,
 ) -> dict[str, Any] | None:
     """跑单个策略的网格寻优，返回其最优点摘要（模块顶层，可被 ProcessPoolExecutor pickle）。
 
@@ -769,6 +882,7 @@ def _optimize_one_strategy(
     try:
         optimizer = ParamGridOptimizer(
             strategy_name=strategy_name,
+            symbol=symbol,
             param_grid=grid,
             df=df,
             cash=cash,
@@ -838,6 +952,7 @@ def _run_optimize_all(df: pd.DataFrame, req: OptimizeAllBacktestRequest) -> dict
                     req.commission,
                     req.slippage,
                     req.execution,
+                    req.symbol,
                 ): name
                 for name, grid in jobs
             }
@@ -848,7 +963,7 @@ def _run_optimize_all(df: pd.DataFrame, req: OptimizeAllBacktestRequest) -> dict
     else:
         for name, grid in jobs:
             res = _optimize_one_strategy(
-                name, grid, df, req.cash, req.commission, req.slippage, req.execution
+                name, grid, df, req.cash, req.commission, req.slippage, req.execution, req.symbol
             )
             if res is not None:
                 raw_results.append(res)

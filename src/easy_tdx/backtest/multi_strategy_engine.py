@@ -51,6 +51,7 @@ class StrategySlot:
     symbol: str
     strategy: Strategy
     df: pd.DataFrame
+    price_basis: str = ""
 
 
 @dataclass
@@ -101,8 +102,8 @@ class MultiStrategyEngine:
         strategies: list[StrategySlot],
         total_cash: float = 1_000_000.0,
         commission: float = 0.0003,
-        min_commission: float = 5.0,
-        stamp_tax: float = 0.001,
+        min_commission: float | None = None,
+        stamp_tax: float | None = None,
         slippage: float = 0.0,
         execution: str = "next_open",
     ) -> None:
@@ -137,6 +138,7 @@ class MultiStrategyEngine:
             cash = allocations.get(key, 0)
             engine = BacktestEngine(
                 strategy=slot.strategy,
+                symbol=slot.symbol,
                 cash=cash,
                 commission=self._commission,
                 min_commission=self._min_commission,
@@ -145,6 +147,7 @@ class MultiStrategyEngine:
                 execution=self._execution,
             )
             individual_results[key] = engine.run(slot.df)
+            individual_results[key].config["price_basis"] = slot.price_basis
 
         total_alloc = sum(allocations.values())
         equity_pct = {k: v / total_alloc if total_alloc > 0 else 0 for k, v in allocations.items()}
@@ -218,8 +221,6 @@ class MultiStrategyEngine:
         每个策略的 total 列 forward-fill 对齐到并集后求和得组合总净值，
         再算回撤。
         """
-        del allocations  # 资金分配不参与曲线形状（各策略独立 full cash 回测，
-        # 合并的是 normalized 的净值贡献；保持签名与 Portfolio 版一致便于对照）
         empty = pd.DataFrame(columns=["datetime", "total", "drawdown", "drawdown_pct"])
         if not results:
             return empty
@@ -241,7 +242,8 @@ class MultiStrategyEngine:
             return empty
 
         aligned = pd.concat(series_list, axis=1).sort_index()
-        aligned = aligned.ffill().fillna(0)
+        # 尚未进入行情区间的账户仍持有其初始现金，不能等首根 K 线才注资。
+        aligned = aligned.ffill().fillna(allocations)
         total = aligned.sum(axis=1)
 
         # 回撤：drawdown 为绝对回撤额（峰值-当前，正值），drawdown_pct 为相对当时

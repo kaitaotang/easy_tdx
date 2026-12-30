@@ -44,6 +44,11 @@ class OrderSimulator:
     stamp_tax: float = 0.001
     slippage: float = 0.0
     slippage_model: SlippageModel | None = None
+    lot_size: int = 100
+
+    def __post_init__(self) -> None:
+        if self.lot_size <= 0:
+            raise ValueError("交易单位必须大于 0")
 
     def simulate(
         self,
@@ -258,11 +263,13 @@ class OrderSimulator:
             买入数量（股）
         """
         if position_mode == "full" or signal_size == 0:
-            # 全仓：计算可用现金能买多少（100股整手）
-            # 先计算最大股数，然后向下取整到100的倍数
+            # 同时满足比例佣金和最低佣金约束，再按市场交易单位向下取整。
             max_cost_per_share = price * (1 + self.commission) + self.slippage
-            max_shares_raw = cash / max_cost_per_share
-            max_shares = int(max_shares_raw / 100) * 100
+            max_shares_raw = min(
+                cash / max_cost_per_share,
+                max(0.0, cash - self.min_commission) / (price + self.slippage),
+            )
+            max_shares = int(max_shares_raw / self.lot_size) * self.lot_size
             return float(max_shares)
         elif position_mode == "fixed":
             # 固定股数
@@ -271,7 +278,7 @@ class OrderSimulator:
             # 总资产的百分比
             total_value = cash  # 简化：假设现金=总资产
             target_value = total_value * signal_size
-            max_shares = int(target_value / price / 100) * 100
+            max_shares = int(target_value / price / self.lot_size) * self.lot_size
             return float(max_shares)
         else:
             return signal_size
@@ -394,7 +401,7 @@ class OrderSimulator:
             if self.reject_policy == "skip":
                 # 对于 percent 模式，original_size 是百分比（如 0.5），不是股数
                 # 对于 fixed/full 模式，original_size 就是股数
-                display_size = original_size if position_mode == "fixed" else 100
+                display_size = original_size if position_mode == "fixed" else self.lot_size
                 return Trade(
                     datetime=self.df.iloc[exec_idx]["datetime"],
                     direction="BUY",
@@ -426,25 +433,21 @@ class OrderSimulator:
                     rejected=True,
                 )
             elif self.reject_policy == "reduce":
-                # reduce 模式：重新计算可买数量
-                available_cash = cash - self.min_commission - slippage
-                if available_cash > price:
-                    reduced_size = int(available_cash / price / 100) * 100
-                    if reduced_size > 0:
-                        commission = self._calculate_commission(reduced_size, price, is_sell=False)
-                        slippage = self._compute_slippage(reduced_size, price, is_sell=False)
-                        return Trade(
-                            datetime=self.df.iloc[exec_idx]["datetime"],
-                            direction="BUY",
-                            size=reduced_size,
-                            price=price,
-                            commission=commission,
-                            slippage=slippage,
-                            pnl=0.0,
-                            rejected=False,
-                        )
-                # 无法买任何数量
-                return None
+                # 成交量相关滑点也要按减量后的股数复算。
+                lo, hi = 0, int(size / self.lot_size)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    qty = mid * self.lot_size
+                    cost = qty * price + self._calculate_commission(qty, price)
+                    if cost + self._compute_slippage(qty, price, False) <= cash:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                if not lo:
+                    return None
+                size = lo * self.lot_size
+                commission = self._calculate_commission(size, price)
+                slippage = self._compute_slippage(size, price, False)
 
         return Trade(
             datetime=self.df.iloc[exec_idx]["datetime"],

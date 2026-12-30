@@ -12,6 +12,7 @@ import ParamGridPicker from '../components/ParamGridPicker.vue'
 import QuoteCarousel from '../components/QuoteCarousel.vue'
 import SymbolPicker from '../components/SymbolPicker.vue'
 import { gradeGridPoint } from '../grading'
+import { toFullSymbol } from '../market'
 import type { GradeResult } from '../grading'
 import type { Category, ExecutionMode } from '../types'
 import { useBacktestStore } from '../stores/backtest'
@@ -127,6 +128,8 @@ async function onRun() {
     cash: cash.value,
     execution: execution.value,
     ohlcv: store.ohlcv,
+    symbol: toFullSymbol(code.value),
+    category: category.value,
   })
 }
 
@@ -149,6 +152,8 @@ async function onRunAll() {
     execution: execution.value,
     workers: workers.value,
     ohlcv: store.ohlcv,
+    symbol: toFullSymbol(code.value),
+    category: category.value,
   })
 }
 
@@ -220,7 +225,7 @@ const rankingGrades = computed<GradeResult[]>(() =>
         <h3>策略</h3>
         <div class="field">
           <select v-model="strategy">
-            <option v-for="s in store.strategies" :key="s.name" :value="s.name">
+            <option v-for="s in store.strategies.filter(s => s.params.length)" :key="s.name" :value="s.name">
               {{ s.label }}（{{ s.name }}）
             </option>
           </select>

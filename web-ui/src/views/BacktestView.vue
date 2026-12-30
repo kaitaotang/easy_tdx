@@ -226,10 +226,14 @@ async function onRun(): Promise<boolean> {
   } else if (category.value !== 'DAY') {
     dividendUnavailableReason.value = '历史股息率目前按日线收盘价计算，请把周期切换为 DAY。'
   } else {
-    dividendUnavailableReason.value = '当前数据源暂未提供美股或港股的历史现金分红。'
+    dividendUnavailableReason.value = /^[A-Za-z]{1,5}$/.test(code.value.trim())
+      ? '美股日线已按拆股和分红再投资复权，账户不另行派息。'
+      : '当前数据源暂未提供港股的历史现金分红。'
   }
   // 2. 再回测
   await store.run({
+    symbol: toFullSymbol(code.value),
+    category: category.value,
     strategy: strategy.value,
     params: params.value,
     cash: cash.value,
@@ -277,25 +281,27 @@ function buildSavedPayload(
   notes: string,
 ): SavedStrategyCreate {
   if (!store.result) throw new Error('没有可保存的回测结果')
+  const config = store.result.config
+  const method = String(config.strategy ?? strategy.value)
   return {
     name,
     kind: 'single',
-    strategy: strategy.value,
-    strategy_label: strategyLabel.value,
-    params: params.value,
+    strategy: method,
+    strategy_label: store.strategies.find(s => s.name === method)?.label ?? method,
+    params: (config.params as typeof params.value) ?? params.value,
     context: {
-      symbol: toFullSymbol(code.value),
-      category: category.value,
+      symbol: config.symbol ?? toFullSymbol(code.value),
+      category: config.category ?? category.value,
       start_date: startDate.value,
       end_date: endDate.value,
     },
     trade_config: {
-      cash: cash.value,
-      commission: commission.value,
-      min_commission: 5,
-      stamp_tax: 0.001,
-      slippage: slippage.value,
-      execution: execution.value,
+      cash: config.cash,
+      commission: config.commission,
+      min_commission: config.min_commission,
+      stamp_tax: config.stamp_tax,
+      slippage: config.slippage,
+      execution: config.execution,
     },
     snapshot: {
       total_return: store.result.performance.total_return,
@@ -400,7 +406,7 @@ async function onSave() {
             <input v-model.number="commission" type="number" min="0" step="0.0001" />
           </div>
           <div class="field">
-            <label>滑点</label>
+            <label>每股滑点金额</label>
             <input v-model.number="slippage" type="number" min="0" step="0.001" />
           </div>
         </div>

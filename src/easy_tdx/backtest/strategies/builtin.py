@@ -57,6 +57,11 @@ class MaCrossStrategy(ParametrizedStrategy):
         Param("slow", int, default=20, min_value=5, max_value=250, label="慢线周期"),
     ]
 
+    def __init__(self, *, skip_bounds: bool = False, **kwargs: object) -> None:
+        super().__init__(skip_bounds=skip_bounds, **kwargs)
+        if self.p["fast"] >= self.p["slow"]:
+            raise ValueError("双均线交叉要求快线周期小于慢线周期")
+
     def init(self) -> None:
         self.ma_fast = self.I(MA, self.data.close, self.p["fast"])
         self.ma_slow = self.I(MA, self.data.close, self.p["slow"])
@@ -212,6 +217,11 @@ class EmaCrossStrategy(ParametrizedStrategy):
         Param("fast", int, default=12, min_value=2, max_value=60, label="快线周期"),
         Param("slow", int, default=26, min_value=5, max_value=120, label="慢线周期"),
     ]
+
+    def __init__(self, *, skip_bounds: bool = False, **kwargs: object) -> None:
+        super().__init__(skip_bounds=skip_bounds, **kwargs)
+        if self.p["fast"] >= self.p["slow"]:
+            raise ValueError("EMA 双线交叉要求快线周期小于慢线周期")
 
     def init(self) -> None:
         self.ema_fast = self.I(EMA, self.data.close, self.p["fast"])
@@ -582,7 +592,9 @@ class AtrTrendRiskStrategy(ParametrizedStrategy):
         Param("trend_period", int, default=50, min_value=10, max_value=250, label="趋势均线周期"),
         Param("atr_period", int, default=14, min_value=5, max_value=60, label="ATR周期"),
         Param("entry_atr", float, default=0.5, min_value=0.0, max_value=4.0, label="突破ATR倍数"),
-        Param("stop_atr", float, default=2.0, min_value=0.5, max_value=6.0, label="初始止损ATR倍数"),
+        Param(
+            "stop_atr", float, default=2.0, min_value=0.5, max_value=6.0, label="初始止损ATR倍数"
+        ),
         Param(
             "trailing_atr",
             float,
@@ -684,3 +696,17 @@ class FslStrategy(ParametrizedStrategy):
             self.buy()
         elif self.dead[i] and self.position["size"] > 0:
             self.sell()
+
+
+@register_strategy(
+    name="buy_hold",
+    label="买入持有",
+    description="首根收盘发出买入信号，按下一根成交规则建仓并持有至期末。",
+)
+class BuyHoldStrategy(ParametrizedStrategy):
+    def init(self) -> None:
+        pass
+
+    def next(self) -> None:
+        if self._bar_index == 0:
+            self.buy()

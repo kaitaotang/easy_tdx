@@ -7,6 +7,8 @@ import type {
   Bar,
   Category,
   DividendEvent,
+  IndependentRequest,
+  IndependentResult,
   MultiStrategyBacktestRequest,
   OptimizeAllBacktestRequest,
   OptimizeBacktestRequest,
@@ -204,7 +206,7 @@ export async function fetchCurrentDividendYield(
 
 /**
  * 按扩展市场标的取 K 线行情（美股/港股等）。
- * 走后端 /ex/bars 接口，单次最多 700 根，自动翻页拼接。
+ * 美股日线统一使用含拆股和分红的复权数据，其余周期走扩展市场接口。
  */
 export async function fetchExBars(
   exMarket: string,
@@ -213,6 +215,15 @@ export async function fetchExBars(
   startDate?: string,
   endDate?: string,
 ): Promise<Bar[]> {
+  if (exMarket === 'US_STOCK' && category === 'DAY') {
+    const params = new URLSearchParams({ code })
+    if (startDate) params.set('start_date', startDate)
+    if (endDate) params.set('end_date', endDate)
+    const resp = await fetch(`${BASE}/backtest/us-bars?${params}`)
+    if (!resp.ok) await throwError(resp)
+    const body = (await resp.json()) as { data: Record<string, unknown>[] }
+    return body.data.map(normalizeBar)
+  }
   let allBars: Bar[] = []
   for (let page = 0; page < MAX_PAGES; page++) {
     const params = new URLSearchParams({
@@ -292,6 +303,16 @@ export async function submitPortfolioTask(
   })
   if (!resp.ok) await throwError(resp)
   return (await resp.json()) as TaskSubmitResponse
+}
+
+export async function compareIndependent(req: IndependentRequest): Promise<IndependentResult> {
+  const resp = await fetch(`${BASE}/backtest/independent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  })
+  if (!resp.ok) await throwError(resp)
+  return (await resp.json()) as IndependentResult
 }
 
 /** 提交多策略组合回测后台任务（资金分仓），返回 task_id。 */

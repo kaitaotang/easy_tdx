@@ -271,7 +271,11 @@ def test_router_create_then_list_get_rename_delete(client: TestClient):
         f"/api/v1/strategies/{sid}",
         json={
             "name": "重跑后的策略",
-            "context": {"symbol": "SZ:000001", "start_date": "2023-01-01", "end_date": "2026-08-09"},
+            "context": {
+                "symbol": "SZ:000001",
+                "start_date": "2023-01-01",
+                "end_date": "2026-08-09",
+            },
             "snapshot": {"total_return": 0.72, "sharpe": 1.8},
         },
     )
